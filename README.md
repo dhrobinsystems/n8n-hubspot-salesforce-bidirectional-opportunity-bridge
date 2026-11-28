@@ -52,6 +52,8 @@ Bidirectional integrations between HubSpot and Salesforce frequently break in en
 
 ## Architecture & Node Breakdown
 
+![Workflow Overview](assets/workflow-overview.png)
+
 ### Visual Flow Diagram (Mermaid)
 
 ```mermaid
