@@ -1,0 +1,603 @@
+{
+  "name": "n8n-hubspot-salesforce-bidirectional-opportunity-bridge",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## HubSpot <-> Salesforce Bidirectional Opportunity Bridge\n\n**Purpose:** Conflict-aware bidirectional sync engine bridging HubSpot marketing/SDR qualification and Salesforce enterprise opportunities. Enforces field-ownership precedence, HMAC-signed loop-prevention tokens, and strict stage-mapping validation.\n\n### Safety Gates Active\n1. `SANDBOX_MODE=true` default — blocks live HubSpot & Salesforce writes until explicitly promoted.\n2. **Loop-Prevention Token Gate** — drops echo events carrying valid bridge signatures (`X-Bridge-Origin-Token` / `bridge_sync_token`).\n3. **Stage-Mapping & Field Precedence Engine** — resolves conflicts deterministically by system-of-record authority and `updated_at` timestamps.",
+        "height": 280,
+        "width": 560,
+        "color": 4
+      },
+      "id": "note-bridge-overview",
+      "name": "Sticky Note - Bridge Architecture",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1360,
+        -220
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Stage 1: Ingress, Loop Guard & Normalization\n- Accepts `POST /webhook/hs-sf-opp-bridge`\n- Verifies `X-Bridge-Secret` and detects self-originated sync loops\n- Normalizes HubSpot deal/qualification or Salesforce Opportunity events into a canonical envelope",
+        "height": 190,
+        "width": 460,
+        "color": 6
+      },
+      "id": "note-bridge-stage1",
+      "name": "Sticky Note - Stage 1 Ingress",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1360,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Stage 2: Stage Validation & Ownership Precedence\n- Validates stage transitions against allowed bidirectional stage map\n- Applies field-level ownership rules (e.g., HubSpot owns MQL/SDR qualification; Salesforce owns Amount/CloseDate/Stage)\n- Signs outbound loop-prevention token with `BRIDGE_LOOP_SECRET`",
+        "height": 190,
+        "width": 480,
+        "color": 5
+      },
+      "id": "note-bridge-stage2",
+      "name": "Sticky Note - Stage 2 Policy Engine",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -760,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Stage 3: Sandbox / Live Target Write & Alerting\n- Routes to Sandbox Dry-Run or live HubSpot / Salesforce API endpoints\n- Emits structured sync telemetry and dispatches Slack alerts on stage/conflict/API errors",
+        "height": 190,
+        "width": 520,
+        "color": 3
+      },
+      "id": "note-bridge-stage3",
+      "name": "Sticky Note - Stage 3 Target Sync",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -140,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "hs-sf-opp-bridge",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-bridge-ingress",
+      "name": "Inbound CRM Event Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [
+        -1320,
+        340
+      ],
+      "webhookId": "YOUR_WEBHOOK_UUID_PLACEHOLDER"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const crypto = require('crypto');\n\nconst input = $input.item.json || {};\nconst headers = input.headers || {};\nconst body = input.body && typeof input.body === 'object' ? input.body : input;\n\nconst parseBool = (val, fallback) => {\n  if (val === undefined || val === null || val === '') return fallback;\n  return ['true', '1', 'yes', 'on'].includes(String(val).trim().toLowerCase());\n};\n\nconst sandboxMode = parseBool($env.SANDBOX_MODE, true);\nconst strictStageGate = parseBool($env.STRICT_STAGE_VALIDATION, true);\nconst enableSlackAlerts = parseBool($env.ENABLE_SLACK_ALERTS, false);\nconst bridgeSecret = ($env.BRIDGE_SHARED_SECRET || '').trim();\nconst loopSecret = ($env.BRIDGE_LOOP_SECRET || 'YOUR_LOOP_SECRET_PLACEHOLDER').trim();\nconst sfApiVersion = ($env.SALESFORCE_API_VERSION || 'v61.0').trim();\n\nconst receivedSecret = String(headers['x-bridge-secret'] || headers['X-Bridge-Secret'] || '').trim();\nconst authValid = !bridgeSecret || (\n  receivedSecret.length === bridgeSecret.length &&\n  crypto.timingSafeEqual(Buffer.from(receivedSecret), Buffer.from(bridgeSecret))\n);\n\nconst sourceSystemRaw = String(body.source_system || headers['x-source-system'] || '').trim().toLowerCase();\nconst sourceSystem = sourceSystemRaw.includes('salesforce') || sourceSystemRaw === 'sf'\n  ? 'salesforce'\n  : sourceSystemRaw.includes('hubspot') || sourceSystemRaw === 'hs'\n    ? 'hubspot'\n    : 'unknown';\n\nconst incomingToken = String(body.bridge_sync_token || headers['x-bridge-origin-token'] || '').trim();\nconst incomingTokenSource = String(body.bridge_origin_system || headers['x-bridge-origin-system'] || '').trim();\n\nlet isLoopEcho = false;\nif (incomingToken && incomingTokenSource) {\n  const expectedToken = crypto\n    .createHmac('sha256', loopSecret)\n    .update(`${incomingTokenSource}:${String(body.correlation_id || body.opportunity_key || '').trim()}`)\n    .digest('hex');\n  if (incomingToken.length === expectedToken.length) {\n    try {\n      isLoopEcho = crypto.timingSafeEqual(Buffer.from(incomingToken), Buffer.from(expectedToken));\n    } catch (_) {\n      isLoopEcho = false;\n    }\n  }\n}\n\nconst record = body.record && typeof body.record === 'object' ? body.record : body;\nconst stageVal = String(record.stage || record.dealstage || record.StageName || '').trim();\nconst amountNum = Number(record.amount ?? record.Amount ?? 0);\nconst closeDate = String(record.close_date || record.closedate || record.CloseDate || '').trim();\nconst updatedAt = String(record.updated_at || record.hs_lastmodifieddate || record.LastModifiedDate || new Date().toISOString()).trim();\nconst sdrQualified = parseBool(record.sdr_qualified ?? record.hs_sdr_qualified, false);\nconst mqlScore = Number(record.mql_score ?? record.hubspot_score ?? 0);\nconst targetEmail = String(record.primary_email || record.email || '').trim().toLowerCase();\nconst oppKey = String(body.opportunity_key || record.external_opp_key || targetEmail || '').trim();\n\nlet rejectionReason = null;\nif (!authValid) {\n  rejectionReason = 'UNAUTHORIZED_BRIDGE_SECRET';\n} else if (isLoopEcho) {\n  rejectionReason = 'LOOP_ECHO_SUPPRESSED';\n} else if (sourceSystem === 'unknown') {\n  rejectionReason = 'UNSUPPORTED_SOURCE_SYSTEM';\n} else if (!oppKey) {\n  rejectionReason = 'MISSING_OPPORTUNITY_KEY';\n}\n\nreturn {\n  json: {\n    processed_at_utc: new Date().toISOString(),\n    config: {\n      sandbox_mode: sandboxMode,\n      strict_stage_gate: strictStageGate,\n      enable_slack_alerts: enableSlackAlerts,\n      sf_api_version: sfApiVersion\n    },\n    ingress: {\n      is_valid: rejectionReason === null,\n      is_loop_echo: isLoopEcho,\n      rejection_reason: rejectionReason,\n      source_system: sourceSystem,\n      target_system: sourceSystem === 'hubspot' ? 'salesforce' : 'hubspot',\n      opportunity_key: oppKey,\n      primary_email: targetEmail\n    },\n    normalized_record: {\n      stage: stageVal,\n      previous_stage: String(record.previous_stage || '').trim(),\n      amount: Number.isFinite(amountNum) ? amountNum : 0,\n      close_date: closeDate,\n      updated_at: updatedAt,\n      sdr_qualified: sdrQualified,\n      mql_score: Number.isFinite(mqlScore) ? mqlScore : 0,\n      owner_email: String(record.owner_email || '').trim().toLowerCase(),\n      notes: String(record.qualification_notes || record.Description || '').trim(),\n      existing_target_state: body.target_snapshot && typeof body.target_snapshot === 'object'\n        ? body.target_snapshot\n        : {}\n    }\n  }\n};"
+      },
+      "id": "code-normalize-loop-guard",
+      "name": "Normalize Event & Enforce Loop Guard",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 1,
+      "position": [
+        -1040,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.ingress.is_valid }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "if-ingress-valid",
+      "name": "Gate: Valid Non-Loop Event?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        -780,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const crypto = require('crypto');\n\nconst item = $input.item.json;\nconst cfg = item.config;\nconst ing = item.ingress;\nconst rec = item.normalized_record;\nconst snap = rec.existing_target_state || {};\nconst loopSecret = ($env.BRIDGE_LOOP_SECRET || 'YOUR_LOOP_SECRET_PLACEHOLDER').trim();\n\nconst hsToSfStageMap = {\n  qualifiedtobuy: 'Qualification',\n  presentationscheduled: 'Proposal/Price Quote',\n  decisionmakerboughtin: 'Negotiation/Review',\n  contractsent: 'Negotiation/Review',\n  closedwon: 'Closed Won',\n  closedlost: 'Closed Lost'\n};\n\nconst sfToHsStageMap = {\n  Prospecting: 'qualifiedtobuy',\n  Qualification: 'qualifiedtobuy',\n  'Needs Analysis': 'presentationscheduled',\n  'Value Proposition': 'presentationscheduled',\n  'Proposal/Price Quote': 'decisionmakerboughtin',\n  'Negotiation/Review': 'contractsent',\n  'Closed Won': 'closedwon',\n  'Closed Lost': 'closedlost'\n};\n\nlet mappedStage = '';\nlet stageValid = false;\nlet stageError = null;\n\nif (ing.source_system === 'hubspot') {\n  const key = rec.stage.toLowerCase().replace(/[^a-z]/g, '');\n  mappedStage = hsToSfStageMap[key] || '';\n  stageValid = Boolean(mappedStage);\n  if (!stageValid) stageError = `UNMAPPED_HUBSPOT_STAGE:${rec.stage || 'EMPTY'}`;\n} else {\n  mappedStage = sfToHsStageMap[rec.stage] || '';\n  stageValid = Boolean(mappedStage);\n  if (!stageValid) stageError = `UNMAPPED_SALESFORCE_STAGE:${rec.stage || 'EMPTY'}`;\n}\n\nconst stageGatePassed = !cfg.strict_stage_gate || stageValid;\n\n// Field-ownership precedence rules:\n// HubSpot owns: sdr_qualified, mql_score, qualification_notes\n// Salesforce owns: amount, close_date, stage (when source is salesforce)\nconst conflicts = [];\nconst outboundFields = {};\n\nconst sourceTs = Date.parse(rec.updated_at) || 0;\nconst targetTs = Date.parse(snap.updated_at || '') || 0;\nconst sourceNewer = sourceTs >= targetTs;\n\nif (ing.source_system === 'hubspot') {\n  // HubSpot -> Salesforce\n  outboundFields.SDR_Qualified__c = rec.sdr_qualified;\n  outboundFields.MQL_Score__c = rec.mql_score;\n  if (rec.notes) outboundFields.Qualification_Summary__c = rec.notes;\n\n  if (stageGatePassed && mappedStage) {\n    if (snap.StageName && snap.StageName !== mappedStage && !sourceNewer) {\n      conflicts.push({ field: 'StageName', reason: 'TARGET_TIMESTAMP_NEWER_HELD', proposed: mappedStage, existing: snap.StageName });\n    } else {\n      outboundFields.StageName = mappedStage;\n    }\n  }\n\n  // Salesforce owns Amount and CloseDate unless target snapshot has none\n  if (snap.Amount === undefined || snap.Amount === null || snap.Amount === '') {\n    if (rec.amount > 0) outboundFields.Amount = rec.amount;\n  } else if (rec.amount > 0 && Number(snap.Amount) !== rec.amount) {\n    conflicts.push({ field: 'Amount', reason: 'SALESFORCE_OWNS_AMOUNT', inbound_hs_amount: rec.amount, sf_amount: Number(snap.Amount) });\n  }\n\n  if (!snap.CloseDate && rec.close_date) {\n    outboundFields.CloseDate = rec.close_date;\n  } else if (rec.close_date && snap.CloseDate && snap.CloseDate !== rec.close_date) {\n    conflicts.push({ field: 'CloseDate', reason: 'SALESFORCE_OWNS_CLOSE_DATE', inbound_hs_date: rec.close_date, sf_date: snap.CloseDate });\n  }\n} else {\n  // Salesforce -> HubSpot\n  if (stageGatePassed && mappedStage) {\n    outboundFields.dealstage = mappedStage;\n  }\n  outboundFields.amount = rec.amount;\n  if (rec.close_date) outboundFields.closedate = rec.close_date;\n\n  // HubSpot owns MQL/SDR qualification fields\n  if (snap.sdr_qualified !== undefined && Boolean(snap.sdr_qualified) !== rec.sdr_qualified) {\n    conflicts.push({ field: 'hs_sdr_qualified', reason: 'HUBSPOT_OWNS_SDR_QUALIFICATION', inbound_sf_val: rec.sdr_qualified, hs_val: Boolean(snap.sdr_qualified) });\n  } else {\n    outboundFields.hs_sdr_qualified = rec.sdr_qualified;\n  }\n\n  if (snap.hubspot_score !== undefined && Number(snap.hubspot_score) !== rec.mql_score) {\n    conflicts.push({ field: 'hubspot_score', reason: 'HUBSPOT_OWNS_MQL_SCORE', inbound_sf_val: rec.mql_score, hs_val: Number(snap.hubspot_score) });\n  } else {\n    outboundFields.hubspot_score = rec.mql_score;\n  }\n}\n\nconst loopToken = crypto\n  .createHmac('sha256', loopSecret)\n  .update(`${ing.target_system}:${ing.opportunity_key}`)\n  .digest('hex');\n\noutboundFields.bridge_origin_system = ing.source_system;\noutboundFields.bridge_sync_token = loopToken;\noutboundFields.bridge_last_synced_at = item.processed_at_utc;\n\nconst canSync = stageGatePassed && Object.keys(outboundFields).length > 0;\n\nreturn {\n  json: {\n    processed_at_utc: item.processed_at_utc,\n    config: cfg,\n    ingress: ing,\n    stage_validation: {\n      raw_stage: rec.stage,\n      mapped_stage: mappedStage || null,\n      stage_valid: stageValid,\n      stage_gate_passed: stageGatePassed,\n      stage_error: stageError\n    },\n    ownership_resolution: {\n      can_sync: canSync,\n      source_newer: sourceNewer,\n      conflicts_detected: conflicts.length,\n      conflicts: conflicts\n    },\n    loop_prevention: {\n      token_algorithm: 'HMAC-SHA256',\n      origin_system: ing.source_system,\n      target_system: ing.target_system,\n      bridge_sync_token: loopToken\n    },\n    outbound_payload: {\n      target_system: ing.target_system,\n      opportunity_key: ing.opportunity_key,\n      fields: outboundFields\n    }\n  }\n};"
+      },
+      "id": "code-stage-and-precedence",
+      "name": "Validate Stage & Resolve Precedence",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 1,
+      "position": [
+        -500,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.ownership_resolution.can_sync }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "if-can-sync",
+      "name": "Gate: Stage & Sync Policy Passed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        -240,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.config.sandbox_mode }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "if-sandbox-gate",
+      "name": "Gate: SANDBOX_MODE Active?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        20,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const item = $input.item.json;\n\nreturn {\n  json: {\n    ...item,\n    sync_execution: {\n      status: 'SANDBOX_DRY_RUN_SIMULATED',\n      live_write_executed: false,\n      target_system: item.outbound_payload.target_system,\n      fields_prepared_count: Object.keys(item.outbound_payload.fields || {}).length\n    }\n  }\n};"
+      },
+      "id": "code-sandbox-sim",
+      "name": "Simulate Target CRM Sync (Sandbox)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 1,
+      "position": [
+        280,
+        40
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.outbound_payload.target_system }}",
+              "operation": "equal",
+              "value2": "salesforce"
+            }
+          ]
+        }
+      },
+      "id": "if-target-is-sf",
+      "name": "Route: Target Is Salesforce?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        280,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "requestMethod": "PATCH",
+        "url": "=https://your-salesforce-domain.example/services/data/{{ $json.config.sf_api_version }}/sobjects/Opportunity/External_Opp_Key__c/{{ encodeURIComponent($json.outbound_payload.opportunity_key) }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "salesforceOAuth2Api",
+        "jsonParameters": true,
+        "headerParametersJson": "={{ JSON.stringify({ 'X-Bridge-Origin-Token': $json.loop_prevention.bridge_sync_token, 'X-Bridge-Origin-System': $json.loop_prevention.origin_system }) }}",
+        "options": {
+          "timeout": 15000
+        },
+        "bodyParametersJson": "={{ JSON.stringify($json.outbound_payload.fields) }}"
+      },
+      "id": "http-sf-upsert",
+      "name": "Upsert Salesforce Opportunity",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 3,
+      "position": [
+        540,
+        180
+      ],
+      "credentials": {
+        "salesforceOAuth2Api": {
+          "id": "YOUR_SALESFORCE_CREDENTIAL_ID",
+          "name": "YOUR_SALESFORCE_CREDENTIAL"
+        }
+      },
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "requestMethod": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/deals/batch/upsert",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "jsonParameters": true,
+        "headerParametersJson": "={{ JSON.stringify({ 'X-Bridge-Origin-Token': $json.loop_prevention.bridge_sync_token, 'X-Bridge-Origin-System': $json.loop_prevention.origin_system }) }}",
+        "options": {
+          "timeout": 15000
+        },
+        "bodyParametersJson": "={{ JSON.stringify({ inputs: [{ idProperty: 'bridge_opportunity_key', id: $json.outbound_payload.opportunity_key, properties: $json.outbound_payload.fields }] }) }}"
+      },
+      "id": "http-hs-upsert",
+      "name": "Upsert HubSpot Deal",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 3,
+      "position": [
+        540,
+        360
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      },
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const upstream = $input.item.json;\nconst hasExecution = Boolean(upstream.sync_execution);\nconst failed = !hasExecution && Boolean(upstream.error || (upstream.statusCode && upstream.statusCode >= 400));\n\nconst baseState = hasExecution\n  ? upstream\n  : ($('Route: Target Is Salesforce?').item.json || upstream);\n\nconst syncExecution = hasExecution\n  ? upstream.sync_execution\n  : failed\n    ? {\n        status: 'LIVE_WRITE_FAILED',\n        live_write_executed: false,\n        target_system: baseState.outbound_payload.target_system,\n        error_message: upstream.message || 'Target CRM API write failed',\n        status_code: upstream.statusCode || 502\n      }\n    : {\n        status: 'LIVE_WRITE_SUCCESS',\n        live_write_executed: true,\n        target_system: baseState.outbound_payload.target_system,\n        fields_synced_count: Object.keys(baseState.outbound_payload.fields || {}).length\n      };\n\nconst hasConflicts = (baseState.ownership_resolution?.conflicts_detected || 0) > 0;\nconst needsAlert = baseState.config.enable_slack_alerts && (failed || hasConflicts);\n\nreturn {\n  json: {\n    ...baseState,\n    sync_execution: syncExecution,\n    needs_slack_alert: needsAlert,\n    alert_summary: failed\n      ? `Target write to ${baseState.outbound_payload.target_system} failed (${syncExecution.status_code})`\n      : hasConflicts\n        ? `Field ownership conflict(s) logged (${baseState.ownership_resolution.conflicts_detected})`\n        : 'NONE'\n  }\n};"
+      },
+      "id": "code-finalize-sync",
+      "name": "Finalize Sync & Alert State",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 1,
+      "position": [
+        820,
+        180
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.needs_slack_alert }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "if-slack-alert",
+      "name": "Gate: Emit Slack Alert?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        1060,
+        180
+      ]
+    },
+    {
+      "parameters": {
+        "channel": "YOUR_SLACK_CHANNEL_NAME",
+        "text": "=:warning: *HS <-> SF Opportunity Bridge Alert*\n*Summary:* {{ $json.alert_summary }}\n*Direction:* `{{ $json.ingress.source_system }} -> {{ $json.ingress.target_system }}`\n*Stage Mapping:* `{{ $json.stage_validation.raw_stage }}` -> `{{ $json.stage_validation.mapped_stage }}`\n*Sync Status:* `{{ $json.sync_execution.status }}`",
+        "otherOptions": {}
+      },
+      "id": "slack-bridge-alert",
+      "name": "Notify RevOps Channel (Slack)",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.1,
+      "position": [
+        1300,
+        80
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "YOUR_SLACK_CREDENTIAL_ID",
+          "name": "YOUR_SLACK_CREDENTIAL"
+        }
+      },
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: $json.sync_execution.status !== 'LIVE_WRITE_FAILED', sandbox_mode: $json.config.sandbox_mode, direction: $json.ingress.source_system + ' -> ' + $json.ingress.target_system, stage_validation: $json.stage_validation, ownership_resolution: $json.ownership_resolution, sync_execution: $json.sync_execution }) }}",
+        "options": {}
+      },
+      "id": "respond-sync-result",
+      "name": "Respond Sync Outcome",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        1540,
+        180
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const item = $input.item.json;\nconst stageErr = item.stage_validation?.stage_error;\nconst conflicts = item.ownership_resolution?.conflicts || [];\nconst code = stageErr || 'SYNC_POLICY_BLOCKED';\n\nreturn {\n  json: {\n    http_status: 422,\n    code: code,\n    raw_stage: item.stage_validation?.raw_stage || '',\n    conflicts: conflicts\n  }\n};"
+      },
+      "id": "code-policy-blocked",
+      "name": "Build Stage/Policy Rejection",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 1,
+      "position": [
+        20,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: false, status: 'REJECTED_BY_STAGE_OR_POLICY_GATE', error_code: $json.code, raw_stage: $json.raw_stage, conflicts: $json.conflicts }) }}",
+        "options": {}
+      },
+      "id": "respond-policy-blocked",
+      "name": "Respond Policy Gate Rejection",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        280,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const item = $input.item.json;\nconst reason = item.ingress.rejection_reason || 'INVALID_INGRESS';\nconst status = reason === 'UNAUTHORIZED_BRIDGE_SECRET'\n  ? 401\n  : reason === 'LOOP_ECHO_SUPPRESSED'\n    ? 200\n    : 400;\n\nreturn {\n  json: {\n    http_status: status,\n    is_loop_echo: Boolean(item.ingress.is_loop_echo),\n    reason: reason,\n    source_system: item.ingress.source_system\n  }\n};"
+      },
+      "id": "code-ingress-disposition",
+      "name": "Build Ingress Disposition",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 1,
+      "position": [
+        -500,
+        520
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: $json.is_loop_echo, disposition: $json.reason, source_system: $json.source_system }) }}",
+        "options": {}
+      },
+      "id": "respond-ingress-disposition",
+      "name": "Respond Ingress Disposition",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        -240,
+        520
+      ]
+    }
+  ],
+  "connections": {
+    "Inbound CRM Event Webhook": {
+      "main": [
+        [
+          {
+            "node": "Normalize Event & Enforce Loop Guard",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Event & Enforce Loop Guard": {
+      "main": [
+        [
+          {
+            "node": "Gate: Valid Non-Loop Event?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gate: Valid Non-Loop Event?": {
+      "main": [
+        [
+          {
+            "node": "Validate Stage & Resolve Precedence",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Ingress Disposition",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Stage & Resolve Precedence": {
+      "main": [
+        [
+          {
+            "node": "Gate: Stage & Sync Policy Passed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gate: Stage & Sync Policy Passed?": {
+      "main": [
+        [
+          {
+            "node": "Gate: SANDBOX_MODE Active?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Stage/Policy Rejection",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gate: SANDBOX_MODE Active?": {
+      "main": [
+        [
+          {
+            "node": "Simulate Target CRM Sync (Sandbox)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Route: Target Is Salesforce?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Simulate Target CRM Sync (Sandbox)": {
+      "main": [
+        [
+          {
+            "node": "Finalize Sync & Alert State",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route: Target Is Salesforce?": {
+      "main": [
+        [
+          {
+            "node": "Upsert Salesforce Opportunity",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Upsert HubSpot Deal",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert Salesforce Opportunity": {
+      "main": [
+        [
+          {
+            "node": "Finalize Sync & Alert State",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert HubSpot Deal": {
+      "main": [
+        [
+          {
+            "node": "Finalize Sync & Alert State",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Finalize Sync & Alert State": {
+      "main": [
+        [
+          {
+            "node": "Gate: Emit Slack Alert?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gate: Emit Slack Alert?": {
+      "main": [
+        [
+          {
+            "node": "Notify RevOps Channel (Slack)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Sync Outcome",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notify RevOps Channel (Slack)": {
+      "main": [
+        [
+          {
+            "node": "Respond Sync Outcome",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Stage/Policy Rejection": {
+      "main": [
+        [
+          {
+            "node": "Respond Policy Gate Rejection",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Ingress Disposition": {
+      "main": [
+        [
+          {
+            "node": "Respond Ingress Disposition",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "pinData": {}
+}
