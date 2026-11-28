@@ -1,0 +1,37 @@
+{
+  "ok": true,
+  "sandbox_mode": true,
+  "direction": "hubspot -> salesforce",
+  "stage_validation": {
+    "raw_stage": "presentationscheduled",
+    "mapped_stage": "Proposal/Price Quote",
+    "stage_valid": true,
+    "stage_gate_passed": true,
+    "stage_error": null
+  },
+  "ownership_resolution": {
+    "can_sync": true,
+    "source_newer": true,
+    "conflicts_detected": 2,
+    "conflicts": [
+      {
+        "field": "Amount",
+        "reason": "SALESFORCE_OWNS_AMOUNT",
+        "inbound_hs_amount": 45000,
+        "sf_amount": 50000
+      },
+      {
+        "field": "CloseDate",
+        "reason": "SALESFORCE_OWNS_CLOSE_DATE",
+        "inbound_hs_date": "2026-12-20",
+        "sf_date": "2026-12-31"
+      }
+    ]
+  },
+  "sync_execution": {
+    "status": "SANDBOX_DRY_RUN_SIMULATED",
+    "live_write_executed": false,
+    "target_system": "salesforce",
+    "fields_prepared_count": 6
+  }
+}
